@@ -1,7 +1,9 @@
 """Hourly Binance SPOT screener (USDT pairs). No API key, no extra packages.
 
-TEST VERSION with one condition, checked on the last CLOSED 1h candle:
-  1h close above the daily EMA20
+Conditions, checked on the last CLOSED 1h candle:
+  1. 1h close above the daily EMA50
+  2. 1h close above the daily EMA10
+  3. Up at least 4% against the previous daily close (day starts 00:00 UTC)
 
 "Daily EMA" = EMA of closed daily candles, updated with this 1h close as
 today's price so far (no future data is used). Times are UTC.
@@ -17,6 +19,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 # ---- settings you can change ----
+MIN_DAY_GAIN = 4.0       # percent
 MIN_HOUR_USDT = 0        # e.g. 100000 to hide thinly traded coins
 # ---------------------------------
 
@@ -84,13 +87,15 @@ def check(symbol, hour_start):
     day_start = last[0] // DAY * DAY
     days = get("klines", symbol=symbol, interval="1d", limit=1000,
                endTime=day_start - 1)
-    if len(days) < 20 or days[-1][0] != day_start - DAY:
+    if len(days) < 50 or days[-1][0] != day_start - DAY:
         return None
-    e20 = ema([float(d[4]) for d in days] + [close], 20)
+    closes = [float(d[4]) for d in days]
+    gain = (close / closes[-1] - 1) * 100
+    e10, e50 = (ema(closes + [close], n) for n in (10, 50))
 
-    if close <= e20:
+    if not (close > e50 and close > e10 and gain >= MIN_DAY_GAIN - 1e-9):
         return None
-    return {"symbol": symbol, "close": plain(close), "ema": plain(e20),
+    return {"symbol": symbol, "close": plain(close), "gain": gain,
             "usdt": usdt}
 
 
@@ -137,7 +142,7 @@ def main():
         results = list(pool.map(safe, pairs))
 
     matches = sorted((m for m, _ in results if m),
-                     key=lambda m: m["usdt"], reverse=True)
+                     key=lambda m: m["gain"], reverse=True)
     errors = [e for _, e in results if e]
     if errors:
         print("Errors:", len(errors), errors[:5])
@@ -151,8 +156,8 @@ def main():
     if errors:
         lines.append(f"Warning: {len(errors)} pairs could not be checked")
     for m in matches:
-        lines.append(f"{m['symbol']}  price {m['close']}  "
-                     f"20EMA {m['ema']}")
+        lines.append(f"{m['symbol']}  {m['close']}  +{m['gain']:.1f}%  "
+                     f"(hour {m['usdt']:,.0f} USDT)")
     report = "\n".join(lines)
     print(report)
 

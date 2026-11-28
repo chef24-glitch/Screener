@@ -1,10 +1,7 @@
 """Hourly Binance SPOT screener (USDT pairs). No API key, no extra packages.
 
-Conditions, checked on the last CLOSED 1h candle:
-  1. Daily EMA50 above daily EMA200
-  2. 1h low below BOTH daily EMA5 and daily EMA10
-  3. 1h close above BOTH daily EMA5 and daily EMA10
-  4. 1h volume at least 2x the previous 1h candle
+TEST VERSION with one condition, checked on the last CLOSED 1h candle:
+  1h close above the daily EMA20
 
 "Daily EMA" = EMA of closed daily candles, updated with this 1h close as
 today's price so far (no future data is used). Times are UTC.
@@ -17,9 +14,9 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal
 
 # ---- settings you can change ----
-VOLUME_MULTIPLE = 2.0
 MIN_HOUR_USDT = 0        # e.g. 100000 to hide thinly traded coins
 # ---------------------------------
 
@@ -28,7 +25,7 @@ HOUR = 3_600_000
 DAY = 86_400_000
 STABLE_OR_FIAT = {
     "USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE", "USD1", "XUSD",
-    "BFUSD", "RLUSD", "PYUSD", "EUR", "EURI", "AEUR", "GBP",
+    "BFUSD", "RLUSD", "U", "PYUSD", "EUR", "EURI", "AEUR", "GBP",
 }
 
 
@@ -74,35 +71,32 @@ def symbols():
 
 def check(symbol, hour_start):
     """Return a match dict, or None. hour_start = open time of the forming hour."""
-    hours = get("klines", symbol=symbol, interval="1h", limit=2,
+    hours = get("klines", symbol=symbol, interval="1h", limit=1,
                 endTime=hour_start - 1)
-    if len(hours) != 2:
-        return None
-    previous, last = hours
-    if last[0] != hour_start - HOUR or previous[0] != hour_start - 2 * HOUR:
-        return None  # missing candles (halted or just listed)
+    if not hours or hours[0][0] != hour_start - HOUR:
+        return None  # missing candle (halted or just listed)
+    last = hours[0]
 
-    low, close = float(last[3]), float(last[4])
-    volume, previous_volume = float(last[5]), float(previous[5])
-    usdt = float(last[7])
-    # volume first: cheap, and avoids downloading daily data for most coins
-    if previous_volume <= 0 or volume < VOLUME_MULTIPLE * previous_volume:
-        return None
+    close, usdt = float(last[4]), float(last[7])
     if usdt < MIN_HOUR_USDT:
         return None
 
     day_start = last[0] // DAY * DAY
     days = get("klines", symbol=symbol, interval="1d", limit=1000,
                endTime=day_start - 1)
-    if len(days) < 200 or days[-1][0] != day_start - DAY:
+    if len(days) < 20 or days[-1][0] != day_start - DAY:
         return None
-    closes = [float(d[4]) for d in days] + [close]
-    e5, e10, e50, e200 = (ema(closes, n) for n in (5, 10, 50, 200))
+    e20 = ema([float(d[4]) for d in days] + [close], 20)
 
-    if not (e50 > e200 and low < min(e5, e10) and close > max(e5, e10)):
+    if close <= e20:
         return None
-    return {"symbol": symbol, "close": last[4].rstrip("0").rstrip("."),
-            "ratio": volume / previous_volume, "usdt": usdt}
+    return {"symbol": symbol, "close": plain(close), "ema": plain(e20),
+            "usdt": usdt}
+
+
+def plain(number):
+    """6 significant digits, never in 1e-05 style."""
+    return format(Decimal(f"{number:.6g}"), "f")
 
 
 def send_telegram(text):
@@ -143,7 +137,7 @@ def main():
         results = list(pool.map(safe, pairs))
 
     matches = sorted((m for m, _ in results if m),
-                     key=lambda m: m["ratio"], reverse=True)
+                     key=lambda m: m["usdt"], reverse=True)
     errors = [e for _, e in results if e]
     if errors:
         print("Errors:", len(errors), errors[:5])
@@ -157,8 +151,8 @@ def main():
     if errors:
         lines.append(f"Warning: {len(errors)} pairs could not be checked")
     for m in matches:
-        lines.append(f"{m['symbol']}  {m['close']}  vol {m['ratio']:.1f}x  "
-                     f"({m['usdt']:,.0f} USDT)")
+        lines.append(f"{m['symbol']}  price {m['close']}  "
+                     f"20EMA {m['ema']}")
     report = "\n".join(lines)
     print(report)
 
